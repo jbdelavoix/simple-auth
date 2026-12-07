@@ -112,6 +112,7 @@ class AuthorizationCode(OIDCAuthorizationCodeMixin):
         self.expires_at = data.get("expires_at", 0)
         self.amr = list(data.get("amr") or [])
         self.auth_version = int(data.get("auth_version") or 0)
+        self.family_id = data.get("family_id")
         self.family_gen = data.get("family_gen")
 
     def get_redirect_uri(self) -> str:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import re
 import secrets
-import sys
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -17,6 +16,7 @@ from app.config import (
     DEFAULT_DEMO_CLIENT_ID,
     DIRECTORY_PATH,
     FRONTEND_ORIGIN,
+    IDENTITY_CONNECTOR,
     IDENTITIES_PATH,
     INITIAL_ADMIN_PASSWORD,
     ISSUER,
@@ -304,14 +304,9 @@ def _initial_admin_password() -> str:
         return INITIAL_ADMIN_PASSWORD
     if seeds_default_admin_password():
         return DEFAULT_ADMIN_PASSWORD
-    generated = secrets.token_urlsafe(18)
-    print(
-        f"simple-auth: initial password for '{DEFAULT_ADMIN_USERNAME}': {generated} "
-        "(it must be changed at first sign-in)",
-        file=sys.stderr,
-        flush=True,
-    )
-    return generated
+    if IDENTITY_CONNECTOR == "ldap":
+        return secrets.token_urlsafe(18)
+    raise RuntimeError("Set OIDC_ADMIN_PASSWORD to initialize the local admin with an HTTPS issuer.")
 
 
 def _demo_client() -> dict[str, Any]:
@@ -883,6 +878,8 @@ class DirectoryStore:
                 ):
                     raise ValueError("username already exists")
                 user["username"] = payload["username"]
+            if "email" in payload and payload["email"] != user.get("email"):
+                user["email_verified"] = False
             for key in ("email", "name", "enabled", "group_ids", "attributes"):
                 if key in payload:
                     user[key] = payload[key]

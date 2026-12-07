@@ -11,6 +11,7 @@ import re
 import secrets
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -369,13 +370,16 @@ def main() -> None:
     assert id_claims.get("email_verified") is False
     assert id_claims.get("amr") == ["pwd"]
 
+    refresh_request = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": "demo-app",
+    }
+    bad_scope = client.post("/oauth/token", data={**refresh_request, "scope": "ungranted"})
+    assert bad_scope.json().get("error") == "invalid_scope", bad_scope.text
     rotated = client.post(
         "/oauth/token",
-        data={
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": "demo-app",
-        },
+        data=refresh_request,
     )
     assert rotated.status_code == 200, rotated.text
     reused = client.post(
@@ -622,10 +626,18 @@ def main() -> None:
     assert me.status_code == 200, me.text
     assert me.json()["username"] == "admin"
     assert me.json()["writable"] is True
+    admin_row = next(item for item in users.json() if item["username"] == "admin")
+    verified = client.put(
+        f"/api/admin/users/{admin_row['id']}",
+        json={"email_verified": True},
+    )
+    assert verified.status_code == 200 and verified.json()["email_verified"] is True
+    email_updated = client.patch("/api/profile", json={"email": "new-admin@example.com"})
+    assert email_updated.status_code == 200, email_updated.text
+    assert app.state.directory.get_user(admin_row["id"])["email_verified"] is False
     patched = client.patch("/api/profile", json={"name": "Smoke Admin"})
     assert patched.status_code == 200, patched.text
     assert patched.json()["name"] == "Smoke Admin"
-    admin_row = next(item for item in users.json() if item["username"] == "admin")
     edited = client.put(
         f"/api/admin/users/{admin_row['id']}",
         json={"name": "Directory Admin", "email": "admin@example.com", "enabled": True},
@@ -726,6 +738,17 @@ def main() -> None:
     assert disabled.status_code == 200, disabled.text
     assert bob.get("/api/profile").status_code == 401
 
+    deletion_token = secrets.token_urlsafe(32)
+    app.state.runtime.save_token({
+        "access_token": deletion_token,
+        "client_id": "demo-app",
+        "user_id": admin_row["id"],
+        "auth_version": app.state.directory.auth_version(admin_row["id"]),
+        "scope": "openid",
+        "expires_at": int(time.time()) + 60,
+    })
+    deletion_headers = {"Authorization": f"Bearer {deletion_token}"}
+    assert client.get("/oauth/userinfo", headers=deletion_headers).status_code == 200
     hidden = client.patch("/api/admin/settings", json={"enable_demo": False})
     assert hidden.status_code == 200, hidden.text
     demo_off = client.get(
@@ -743,6 +766,7 @@ def main() -> None:
     assert client.delete("/api/admin/clients/demo-app").status_code in (200, 204)
     assert client.patch("/api/admin/settings", json={"enable_demo": True}).status_code == 200
     restored = next(item for item in client.get("/api/admin/clients").json() if item["client_id"] == "demo-app")
+    assert client.get("/oauth/userinfo", headers=deletion_headers).status_code == 401
     assert restored["token_endpoint_auth_method"] == "none", restored
     assert "http://localhost:5173/demo/callback" in restored["redirect_uris"], restored
     assert "http://localhost:8000/demo" in restored["post_logout_redirect_uris"], restored

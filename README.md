@@ -29,7 +29,10 @@ docker compose up --build
 - Console: http://localhost:8000/admin  
 - Discovery: http://localhost:8000/.well-known/openid-configuration  
 
-Seed account (local connector): `admin` (`admins` group). With an HTTP issuer its password is `admin`. With an HTTPS issuer it is random and printed once in the container log on first start (`docker compose logs auth`), unless `OIDC_ADMIN_PASSWORD` is set.  
+Compose binds port 8000 to loopback by default. Keep this binding with a reverse proxy on the same host. `OIDC_BIND_ADDRESS` overrides it for other topologies.
+
+Seed account (local connector): `admin` (`admins` group). For local development with an HTTP issuer, its password defaults to `admin`. Set `OIDC_ADMIN_PASSWORD` before the first start with an HTTPS issuer. Existing identity stores can start without this variable.
+
 Change the password on first sign-in (min. 12 characters, letters and digits).
 
 In production: HTTPS (`OIDC_ISSUER=https://…`). Cookie `Secure`, admin MFA, and the HTTP ban follow the issuer: an HTTPS issuer answers every route but `/api/health` with `400 insecure_transport` unless the request is HTTPS end to end or comes from a trusted proxy with `X-Forwarded-Proto: https`. Set `OIDC_ALLOWED_HOSTS=auth.example.com` and `OIDC_TRUSTED_PROXIES` to the reverse proxy address (required, or every request is refused) so audit logs keep the client IP and the backend can read `X-Forwarded-*`. Set `OIDC_SECRET_KEY` (kept outside `data/`) so TOTP secrets are not encrypted with a key stored next to them. The PKCE demo is off by default on an HTTPS issuer.  

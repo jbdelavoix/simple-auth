@@ -4,11 +4,12 @@ import time
 from typing import Any
 
 from authlib.common.security import generate_token
-from authlib.oauth2.rfc6749 import AuthorizationServer
+from authlib.oauth2.rfc6749 import AuthorizationServer, InvalidGrantError
 from authlib.oauth2.rfc6750 import BearerTokenGenerator
 from fastapi.responses import JSONResponse, Response
 from joserfc.jwk import KeySet
 
+from app.audit import audit
 from app.config import (
     ACCESS_TOKEN_EXPIRES,
     DEFAULT_DEMO_CLIENT_ID,
@@ -86,11 +87,13 @@ class DirectoryAuthorizationServer(AuthorizationServer):
         user_id = user.id if user else None
         code = getattr(request, "authorization_code", None)
         refresh = getattr(request, "refresh_token", None)
+        family_id = f"{user_id}:{client_id}" if user_id else client_id
         family_gen = None
         auth_version = int(getattr(user, "auth_version", 0) or 0) if user else 0
         amr = list(getattr(user, "amr", None) or []) if user else []
         auth_time = getattr(user, "auth_time", None) if user else None
         if code is not None:
+            family_id = code.family_id or family_id
             if getattr(code, "family_gen", None) is not None:
                 family_gen = int(code.family_gen)
             auth_version = int(getattr(code, "auth_version", auth_version) or 0)
@@ -99,7 +102,8 @@ class DirectoryAuthorizationServer(AuthorizationServer):
             if code.get_auth_time():
                 auth_time = code.get_auth_time()
         if refresh is not None:
-            data = getattr(refresh, "_data", {}) or {}
+            data = refresh._data
+            family_id = data.get("family_id") or family_id
             if data.get("family_gen") is not None:
                 family_gen = int(data["family_gen"])
             if data.get("auth_version") is not None:
@@ -115,7 +119,7 @@ class DirectoryAuthorizationServer(AuthorizationServer):
             "scope": token.get("scope") or "",
             "client_id": client_id,
             "user_id": user_id,
-            "family_id": f"{user_id}:{client_id}" if user_id else client_id,
+            "family_id": family_id,
             "family_gen": family_gen,
             "auth_version": auth_version,
             "amr": amr,
@@ -125,7 +129,11 @@ class DirectoryAuthorizationServer(AuthorizationServer):
             "refresh_token_expires_at": (now + REFRESH_TOKEN_EXPIRES) if token.get("refresh_token") else None,
             "revoked": False,
         }
-        self.runtime.save_token(item)
+        status = self.runtime.save_token(item, replaces=refresh.refresh_token if refresh else None)
+        if status == "reuse":
+            audit("refresh_reuse", family_id=family_id, client_id=client_id, user_id=user_id)
+        if status != "ok":
+            raise InvalidGrantError()
 
     def resolve_user(self, user_id: str | None) -> UserAccount | None:
         if not user_id:
@@ -172,6 +180,9 @@ class DirectoryAuthorizationServer(AuthorizationServer):
         item = self.runtime.get_token_by_access(access_token)
         if not item:
             return None
+        client = self.query_client(item["client_id"])
+        if client is None:
+            return None
         user = self.resolve_user(item.get("user_id")) if item.get("user_id") else None
         if item.get("user_id") and not token_is_current(self.directory, item, user):
             return None
@@ -179,5 +190,4 @@ class DirectoryAuthorizationServer(AuthorizationServer):
             user.amr = list(item.get("amr") or ["pwd"])
             user.auth_time = item.get("auth_time")
             user.auth_version = int(item.get("auth_version") or 0)
-        client = self.query_client(item["client_id"])
         return OAuth2Token(item, client=client, user=user)

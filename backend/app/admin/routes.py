@@ -504,9 +504,11 @@ def delete_client(
     client_id: str,
     admin: Annotated[UserAccount, Depends(require_admin)],
     directory: Annotated[DirectoryStore, Depends(get_directory)],
+    runtime: Annotated[RuntimeStore, Depends(get_runtime)],
 ):
     try:
         directory.delete_client(client_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Client not found") from exc
+    runtime.revoke_client(client_id)
     audit("client_delete", client_id=client_id, admin_id=admin.id, actor=admin.username)

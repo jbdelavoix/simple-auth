@@ -108,42 +108,8 @@ class RefreshTokenGrant(grants.RefreshTokenGrant):
         self.server: DirectoryAuthorizationServer = server
 
     def authenticate_refresh_token(self, refresh_token):
-        item, status = self.server.runtime.consume_refresh_token(refresh_token)
-        if status == "reuse":
-            from app.audit import audit
-
-            audit(
-                "refresh_reuse",
-                family_id=(item or {}).get("family_id"),
-                client_id=(item or {}).get("client_id"),
-                user_id=(item or {}).get("user_id"),
-            )
-            return None
-        if not item or status != "ok":
-            return None
-        client = self.server.query_client(item["client_id"])
-        user = self.server.resolve_user(item.get("user_id")) if item.get("user_id") else None
-        if not user or not user.enabled or user.must_change_password:
-            return None
-        if int(item.get("auth_version") or 0) != self.server.directory.auth_version(user.id):
-            return None
-        if client and not client.allows_user(user.group_names):
-            from app.audit import audit
-
-            audit(
-                "client_forbidden",
-                user_id=user.id,
-                username=user.username,
-                client_id=client.client_id,
-            )
-            return None
-        user.amr = list(item.get("amr") or ["pwd"])
-        user.auth_time = item.get("auth_time")
-        user.auth_version = int(item.get("auth_version") or 0)
-        token = OAuth2Token(item, client=client, user=user)
-        if token.is_refresh_token_active():
-            return token
-        return None
+        item = self.server.runtime.get_token_by_refresh(refresh_token, include_revoked=True)
+        return OAuth2Token(item) if item else None
 
     def authenticate_user(self, credential):
         user = self.server.resolve_user(credential.user_id)
@@ -152,13 +118,20 @@ class RefreshTokenGrant(grants.RefreshTokenGrant):
         data = getattr(credential, "_data", {}) or {}
         if int(data.get("auth_version") or 0) != self.server.directory.auth_version(user.id):
             return None
+        client = self.request.client
+        if not client.allows_user(user.group_names):
+            from app.audit import audit
+
+            audit("client_forbidden", user_id=user.id, username=user.username, client_id=client.client_id)
+            return None
         user.amr = list(data.get("amr") or ["pwd"])
         user.auth_time = data.get("auth_time")
         user.auth_version = int(data.get("auth_version") or 0)
         return user
 
     def revoke_old_credential(self, credential):
-        self.server.runtime.mark_refresh_rotated(credential.refresh_token)
+        # The store revokes the old credential in the same transaction as the insert.
+        return None
 
 
 class OpenIDCode(_OpenIDCode):

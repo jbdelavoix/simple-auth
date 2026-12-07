@@ -3,7 +3,7 @@ services:
     build: .
     image: ${OIDC_IMAGE:-simple-auth:local}
     ports:
-      - "8000:8000"
+      - "${OIDC_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     # Match the owner of the ./data bind mount. Default is the usual first
     # Linux user. Override with the host uid: PUID=$(id -u) PGID=$(id -g)
     user: "${PUID:-1000}:${PGID:-1000}"

@@ -337,7 +337,7 @@ class RuntimeStore:
             if int(row["expires_at"]) <= _now():
                 return None, "expired"
             found = _loads(row["payload"])
-            family_id = f"{found.get('user_id')}:{found.get('client_id')}"
+            family_id = f"code:{digest}"
             epoch = self._epoch(conn, family_id)
             conn.execute(
                 """
@@ -390,7 +390,7 @@ class RuntimeStore:
             )
 
     # --- tokens ---
-    def save_token(self, token_data: dict[str, Any]) -> dict[str, Any]:
+    def save_token(self, token_data: dict[str, Any], *, replaces: str | None = None) -> str:
         item = dict(token_data)
         access = item.pop("access_token", None)
         refresh = item.pop("refresh_token", None)
@@ -400,6 +400,10 @@ class RuntimeStore:
             item["refresh_token_hash"] = token_digest(str(refresh))
         family_id = str(item.get("family_id") or "")
         with self._tx() as conn:
+            if replaces:
+                status = self._consume_refresh_token(conn, replaces, item["client_id"])
+                if status != "ok":
+                    return status
             epoch = self._epoch(conn, family_id)
             if item.get("family_gen") is None:
                 item["family_gen"] = epoch
@@ -427,11 +431,7 @@ class RuntimeStore:
                     _dumps(item),
                 ),
             )
-        if access:
-            item["access_token"] = access
-        if refresh:
-            item["refresh_token"] = refresh
-        return item
+        return "ok"
 
     def get_token_by_access(self, access_token: str) -> dict[str, Any] | None:
         digest = token_digest(access_token)
@@ -451,38 +451,27 @@ class RuntimeStore:
         found["access_token"] = access_token
         return found
 
-    def consume_refresh_token(self, refresh_token: str) -> tuple[dict[str, Any] | None, str]:
-        """Rotate a refresh token. Reuse revokes the whole family."""
-        digest = token_digest(refresh_token)
-        with self._tx() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM tokens
-                WHERE refresh_hash = ?
-                ORDER BY id
-                LIMIT 1
-                """,
-                (digest,),
-            ).fetchone()
-            if not row:
-                return None, "missing"
-            family_id = str(row["family_id"] or "")
-            epoch = self._epoch(conn, family_id)
-            token_gen = int(row["family_gen"] or 0)
-            expires = row["refresh_expires_at"]
-            if expires and int(expires) <= _now():
-                return None, "expired"
-            if row["revoked"] or token_gen != epoch:
-                self._kill_family(conn, family_id)
-                found = self._token_from_row(row)
-                found["revoked"] = True
-                return found, "reuse"
-            conn.execute("UPDATE tokens SET revoked = 1 WHERE id = ?", (row["id"],))
-            result = self._token_from_row(row)
-            result["revoked"] = False
-            result["refresh_token"] = refresh_token
-            result["family_gen"] = epoch
-            return result, "ok"
+    def _consume_refresh_token(self, conn: sqlite3.Connection, refresh_token: str, client_id: str) -> str:
+        row = conn.execute(
+            """
+            SELECT id, family_id, family_gen, revoked, refresh_expires_at FROM tokens
+            WHERE refresh_hash = ? AND client_id = ?
+            ORDER BY id
+            LIMIT 1
+            """,
+            (token_digest(refresh_token), client_id),
+        ).fetchone()
+        if not row:
+            return "missing"
+        expires = row["refresh_expires_at"]
+        if expires and int(expires) <= _now():
+            return "expired"
+        family_id = str(row["family_id"] or "")
+        if row["revoked"] or int(row["family_gen"]) != self._epoch(conn, family_id):
+            self._kill_family(conn, family_id)
+            return "reuse"
+        conn.execute("UPDATE tokens SET revoked = 1 WHERE id = ?", (row["id"],))
+        return "ok"
 
     def get_token_by_refresh(self, refresh_token: str, include_revoked: bool = False) -> dict[str, Any] | None:
         digest = token_digest(refresh_token)
@@ -515,14 +504,6 @@ class RuntimeStore:
             )
         return cur.rowcount > 0
 
-    def mark_refresh_rotated(self, refresh_token: str) -> None:
-        digest = token_digest(refresh_token)
-        with self._tx() as conn:
-            conn.execute(
-                "UPDATE tokens SET revoked = 1 WHERE refresh_hash = ?",
-                (digest,),
-            )
-
     def revoke_user(self, user_id: str) -> None:
         with self._tx() as conn:
             families = [
@@ -540,6 +521,23 @@ class RuntimeStore:
                 self._kill_family(conn, family_id)
             conn.execute("DELETE FROM authorization_codes WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM session_tickets WHERE user_id = ?", (user_id,))
+
+    def revoke_client(self, client_id: str) -> None:
+        with self._tx() as conn:
+            families = conn.execute(
+                """
+                SELECT family_id FROM tokens WHERE client_id = ?
+                UNION
+                SELECT family_id FROM used_codes WHERE client_id = ?
+                """,
+                (client_id, client_id),
+            ).fetchall()
+            for row in families:
+                self._kill_family(conn, row["family_id"] or "")
+            conn.execute("DELETE FROM tokens WHERE client_id = ?", (client_id,))
+            conn.execute("DELETE FROM authorization_codes WHERE client_id = ?", (client_id,))
+            conn.execute("DELETE FROM used_codes WHERE client_id = ?", (client_id,))
+            conn.execute("DELETE FROM nonces WHERE client_id = ?", (client_id,))
 
     def revoke_all_credentials(self) -> dict[str, int]:
         with self._tx() as conn:
